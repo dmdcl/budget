@@ -1,0 +1,8 @@
+# Agent notes: untracked on purpose (the repo is published by Pages from main)
+CLAUDE.md
+
+# Firebase emulator logs
+*-debug.log
+
+# Dev-only test dependencies (firebase/)
+node_modules/
