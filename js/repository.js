@@ -14,6 +14,27 @@
  * @property {number} amount           Centavos, entero > 0.
  * @property {string | null} categoryId
  * @property {string} description      Hasta 200 caracteres ('' si no hay).
+ * @property {string | null} accountId Cuenta (null: movimiento de antes de migrar).
+ * @property {number | null} delta     +amount si es ingreso, -amount si es gasto (null antes de migrar).
+ */
+
+/**
+ * @typedef {Object} Account
+ * @property {string} id
+ * @property {string} name
+ * @property {'debit'} kind
+ * @property {number} opening          Saldo inicial, centavos (puede ser negativo).
+ * @property {number} balance          Saldo = opening + suma de los delta de sus movimientos.
+ * @property {boolean} archived
+ * @property {string | null} lastTxId  Último movimiento que movió el saldo.
+ */
+
+/**
+ * @typedef {Object} Migration  Marcador users/{uid}/settings/migration.
+ * @property {'none' | 'running' | 'done'} state  'none': no existe todavía.
+ * @property {string} [accountId]
+ * @property {number | null} [migratedCount]
+ * @property {number | null} [migratedSum]
  */
 
 /**
@@ -39,9 +60,28 @@
  *   Escucha los movimientos del mes 'YYYY-MM', del más reciente al más antiguo:
  *   llama a onChange con la lista completa al inicio y tras cada cambio (de este
  *   u otro dispositivo). Devuelve la función que deja de escuchar.
- * @property {(data: Omit<Transaction, 'id'>) => Promise<string>} addTransaction  Devuelve el id nuevo.
- * @property {(id: string, data: Omit<Transaction, 'id'>) => Promise<void>} updateTransaction
- * @property {(id: string) => Promise<void>} deleteTransaction
+ * @property {(data: Omit<Transaction, 'id' | 'delta'>) => Promise<string>} addTransaction
+ *   Con accountId. Escribe el movimiento y mueve el saldo de su cuenta en un
+ *   solo lote. Devuelve el id nuevo.
+ * @property {(id: string, data: Omit<Transaction, 'id' | 'delta'>, previous: Transaction) => Promise<void>} updateTransaction
+ *   previous: el movimiento como estaba (su delta y su cuenta). El saldo se
+ *   mueve por la diferencia; si el delta guardado ya cambió, las reglas lo rechazan.
+ * @property {(id: string, previous: Transaction) => Promise<void>} deleteTransaction
+ * @property {(id: string, onChange: (account: Account | null) => void, onError: (err: Error) => void) => () => void} watchAccount
+ * @property {(accountId: string, change: number) => Promise<void>} adjustBalance
+ *   AJUSTAR SALDO: suma `change` a opening y a balance a la vez.
+ * @property {(onChange: (m: Migration) => void, onError: (err: Error) => void) => () => void} watchMigration
+ * @property {() => Promise<Migration>} getMigration  Leído del servidor.
+ * @property {(m: { backupSha256: string }) => Promise<void>} startMigration
+ *   Crea el marcador (running) y la cuenta Principal vacía en un lote.
+ * @property {() => Promise<Array<{ id: string, type: EntryType, amount: number }>>} listOldTransactions
+ *   Movimientos sin cuenta, leídos del servidor, ordenados por id.
+ * @property {(items: Array<{ id: string, type: EntryType, amount: number }>, accountId: string) => Promise<void>} migrateTransactions
+ *   Un lote (hasta 500): cada movimiento gana accountId y delta.
+ * @property {(accountId: string) => Promise<{ all: number, migrated: number, sum: number }>} migrationTotals
+ *   Conteos y suma de delta calculados en el servidor (consultas de agregación).
+ * @property {(f: { accountId: string, opening: number, balance: number, migratedCount: number, migratedSum: number }) => Promise<void>} finishMigration
+ * @property {(id: string) => Promise<Account | null>} getAccount  Leída del servidor.
  * @property {() => Promise<Category[]>} listCategories  Ordenadas por nombre.
  * @property {(data: Omit<Category, 'id'>) => Promise<string>} addCategory  Devuelve el id nuevo.
  * @property {(id: string, data: Omit<Category, 'id'>) => Promise<void>} updateCategory

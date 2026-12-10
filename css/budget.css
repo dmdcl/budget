@@ -145,13 +145,16 @@
 
 .tx__totals {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: var(--b-sp-2);
   margin-top: var(--b-sp-4);
 }
 
 .tx__totals > div,
-.tx__form {
+.tx__form,
+.tx__adjust,
+.tx__readonly,
+.mig {
   background-color: var(--color-card-bg);
   border: 1px solid var(--color-border);
   padding: var(--b-sp-3);
@@ -240,6 +243,62 @@
 
 .tx__link:hover { color: var(--color-tint); }
 
+/* SALDO GENERAL: AJUSTAR under the amount */
+.tx__totals .tx__link { margin-top: var(--b-sp-1); }
+
+/* AJUSTAR SALDO form, under the totals */
+.tx__adjust {
+  display: grid;
+  grid-template-columns: minmax(0, 24rem);
+  gap: var(--b-sp-2);
+  margin-top: var(--b-sp-2);
+}
+
+/* Read-only note in the form's column (before migrating) */
+.tx__readonly { margin-top: 0; }
+
+/* Item without EDITAR / BORRAR (read-only) */
+.tx__item--readonly { grid-template-columns: auto 1fr auto; }
+
+/* ── Migration to accounts (A1c) ── */
+.mig { margin-top: var(--b-sp-4); }
+
+.mig__steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--b-sp-3);
+  margin-top: var(--b-sp-3);
+}
+
+.mig__step .budget__btn { margin-top: var(--b-sp-1); }
+
+.mig__review {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--b-sp-2);
+  margin-top: var(--b-sp-3);
+}
+
+.mig__review > div {
+  border: 1px solid var(--color-border);
+  padding: var(--b-sp-2);
+}
+
+.mig__review dt {
+  font-family: var(--font-oswald);
+  font-size: var(--b-fs-text);
+  color: var(--color-highlight);
+  letter-spacing: 1px;
+}
+
+.mig__review dd {
+  font-size: var(--b-fs-body);
+  color: var(--color-text-primary);
+  margin-top: var(--b-sp-1);
+}
+
+.mig .tx__actions { margin-top: var(--b-sp-3); }
+
 /* ── Backup (A1a): JSON export at the bottom of the app ── */
 .budget__backup {
   display: flex;
@@ -262,6 +321,10 @@
 ───────────────────────────────────────── */
 @media (max-width: 1024px) {
   .budget__inner { padding: var(--b-sp-4) var(--b-sp-3); }
+  .tx__totals,
+  .mig__steps,
+  .mig__review { grid-template-columns: repeat(2, 1fr); }
+  .mig__step:last-child { grid-column: 1 / -1; }
 }
 
 /* ─────────────────────────────────────────
@@ -278,7 +341,10 @@
 @media (max-width: 768px) {
   .budget__inner { padding: var(--b-sp-3) var(--b-sp-2); }
   .tx__totals,
-  .tx__form { grid-template-columns: 1fr; }
+  .tx__form,
+  .tx__adjust,
+  .mig__steps,
+  .mig__review { grid-template-columns: 1fr; }
   .budget__user { display: none; }
   .budget__signout { padding: 0 var(--b-sp-3); }
   /* Tap targets: at least 44px */
@@ -296,4 +362,8 @@
   .tx__amount { grid-area: amount; }
   .tx__item .tx__link:nth-of-type(1) { grid-area: edit; }
   .tx__item .tx__link:nth-of-type(2) { grid-area: del; }
+  .tx__item--readonly {
+    grid-template-columns: 1fr auto;
+    grid-template-areas: "date amount" "desc desc";
+  }
 }
