@@ -11,10 +11,9 @@ import { readFileSync } from 'node:fs';
 import { after, before, beforeEach, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { createBackup } from '../../js/backup.js';
+import { collection, doc, getDoc, getDocs, setDoc } from 'firebase/firestore';
 import { createFirestoreRepository, PRINCIPAL_ID as P } from '../../js/firestore-repository.js';
-import { finishMigration, migrateAll, migrationReport, runMigration, verifyBackup } from '../../js/migration.js';
+import { finishMigration, migrateAll, migrationReport, runMigration } from '../../js/migration.js';
 import { legacyMovements, totals } from '../scripts/seed.mjs';
 
 const FIREBASE_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -60,13 +59,22 @@ async function waitFor(check, timeout = 5000) {
   }
 }
 
+// Raw transaction documents, read with the rules off.
+async function snapshotDocs() {
+  let transactions;
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    transactions = (await getDocs(collection(ctx.firestore(), 'users', 'alice', 'transactions'))).docs.map((d) => d.data());
+  });
+  return { transactions };
+}
+
 // Migration states, seeded with the rules off (P = the Principal account id).
 const ACCOUNT = `users/alice/accounts/${P}`;
 const MARKER = 'users/alice/settings/migration';
 const EMPTY_ACCOUNT = { name: 'Principal', kind: 'debit', opening: 0, balance: 0, archived: false, lastTxId: null };
 async function seedDone({ opening = 0, balance = 0 } = {}) {
   await seed(MARKER, {
-    state: 'done', accountId: P, backupSha256: 'a'.repeat(64), startedAt: new Date('2026-12-01T12:00:00Z'),
+    state: 'done', accountId: P, startedAt: new Date('2026-12-01T12:00:00Z'),
     doneAt: new Date('2026-12-01T12:05:00Z'), migratedCount: 0, migratedSum: balance - opening,
   });
   await seed(ACCOUNT, { ...EMPTY_ACCOUNT, opening, balance });
@@ -83,8 +91,9 @@ async function seedOld(count) {
 async function snapshot() {
   let out;
   await env.withSecurityRulesDisabled(async (ctx) => {
-    const repo = createFirestoreRepository(ctx.firestore(), 'alice');
-    const { transactions, accounts, settings } = await repo.exportData();
+    const fs = ctx.firestore();
+    const read = async (name) => (await getDocs(collection(fs, 'users', 'alice', name))).docs.map((d) => ({ id: d.id, ...d.data() }));
+    const [transactions, accounts, settings] = await Promise.all([read('transactions'), read('accounts'), read('settings')]);
     const sum = (f) => transactions.reduce((s, t) => s + f(t), 0);
     const account = accounts.find((a) => a.id === P);
     out = {
@@ -100,7 +109,15 @@ async function snapshot() {
   });
   return out;
 }
-const backupText = async (repo, uid = 'alice') => (await createBackup(repo, uid)).text;
+// A running marker (with or without the hash an earlier app version wrote) and
+// the empty Principal account, as a started migration leaves them.
+async function seedRunning({ withHash = false } = {}) {
+  await seed(MARKER, {
+    state: 'running', accountId: P, ...(withHash ? { backupSha256: 'e'.repeat(64) } : {}),
+    startedAt: new Date('2026-12-01T12:00:00Z'),
+  });
+  await seed(ACCOUNT, EMPTY_ACCOUNT);
+}
 
 describe('transactions', () => {
   test('add, update and delete move the Principal balance in the same batch and store only the model fields', async () => {
@@ -215,7 +232,7 @@ describe('accounts and the migration marker', () => {
     const states = [];
     const unsubscribe = repoFor('alice').watchMigration((m) => states.push(m.state), (err) => states.push(err.code));
     await waitFor(() => states[0] === 'none');
-    await repoFor('alice').startMigration({ backupSha256: 'b'.repeat(64) });
+    await repoFor('alice').startMigration();
     await waitFor(() => states.at(-1) === 'running');
     await repoFor('alice').finishMigration({ accountId: P, opening: 0, balance: 0, migratedCount: 0, migratedSum: 0 });
     await waitFor(() => states.at(-1) === 'done');
@@ -229,83 +246,72 @@ describe('accounts and the migration marker', () => {
   });
 });
 
-describe('exportData (backup)', () => {
-  test("returns every one of the user's documents exactly as stored", async () => {
-    await seedDone({ opening: 1000, balance: 700 });
-    await seed('users/alice/transactions/a',
-      { date: '2026-11-02', type: 'expense', amount: 300, categoryId: null, description: '', accountId: P, delta: -300 });
-    await seed('users/alice/categories/c1', { name: 'Sueldo', type: 'income', budget: 0 });
-    await seed('users/bob/transactions/x', { date: '2026-11-03', type: 'expense', amount: 1 });
-    const data = await repoFor('alice').exportData();
-    assert.deepEqual(data.accounts, [{ id: P, ...EMPTY_ACCOUNT, opening: 1000, balance: 700 }]);
-    assert.deepEqual(data.transactions, [
-      { id: 'a', date: '2026-11-02', type: 'expense', amount: 300, categoryId: null, description: '', accountId: P, delta: -300 },
-    ]);
-    assert.deepEqual(data.categories, [{ id: 'c1', name: 'Sueldo', type: 'income', budget: 0 }]);
-    assert.deepEqual(data.settings.map((d) => [d.id, d.state]), [['migration', 'done']]);
-  });
-
-  test('fails off the allowlist', async () => {
-    await assert.rejects(repoFor('carol').exportData(), (err) => err.code === 'permission-denied');
-  });
-});
-
 describe('migration (js/migration.js on the emulator)', () => {
-  test('verifyBackup accepts a fresh backup of the same account and rejects a stale, edited or foreign one', async () => {
-    await seedOld(20);
-    const repo = repoFor('alice');
-    const text = await backupText(repo);
-    const ok = await verifyBackup(repo, 'alice', text);
-    assert.equal(ok.ok, true);
-    assert.equal(ok.summary.transactions.count, 20);
-
-    const edited = JSON.parse(text);
-    edited.data.transactions[0].amount += 1;
-    assert.equal((await verifyBackup(repo, 'alice', JSON.stringify(edited))).ok, false);
-    assert.match((await verifyBackup(repo, 'bob', text)).reason, /otra cuenta/);
-    await seed('users/alice/transactions/extra', { date: '2026-11-20', type: 'expense', amount: 1 });
-    assert.match((await verifyBackup(repo, 'alice', text)).reason, /no coincide con tus datos de ahora/);
-  });
-
-  test('runMigration moves every old movement to Principal: balance = real balance, opening = real - sum', async () => {
-    const before = await seedOld(120);
-    const repo = repoFor('alice');
-    const { sha256 } = await verifyBackup(repo, 'alice', await backupText(repo));
-    const progress = [];
-    const report = await runMigration(repo,
-      { uid: 'alice', backupSha256: sha256, realBalance: 1234567, batchSize: 50, onProgress: (p) => progress.push(p.done) });
-    const net = before.income - before.expense;
-    assert.deepEqual(progress, [50, 100, 120]);
-    assert.deepEqual(report, { state: 'done', count: 120, all: 120, sum: net, opening: 1234567 - net, balance: 1234567, diff: net, ok: true });
-    assert.deepEqual(await snapshot(), {
-      count: 120, old: 0, income: before.income, expense: before.expense, sumDelta: net,
-      opening: 1234567 - net, balance: 1234567, state: 'done',
+  // The rehearsal: 0, 1 and 1,000 old movements, before and after.
+  for (const n of [0, 1, 1000]) {
+    test(`runMigration with ${n} old movements: count, sum(delta) = income - expense, opening, balance, marker`, async () => {
+      const expected = n ? await seedOld(n) : { income: 0, expense: 0 };
+      const net = expected.income - expected.expense;
+      const real = 1234567;
+      const before = await snapshot();
+      assert.deepEqual([before.count, before.old, before.state, before.opening, before.balance], [n, n, 'none', null, null]);
+      const report = await runMigration({ repo: repoFor('alice'), realBalance: real });
+      const after = await snapshot();
+      console.log(`  rehearsal ${n}: before ${JSON.stringify(before)} -> after ${JSON.stringify(after)}`);
+      assert.deepEqual(after, { count: n, old: 0, income: expected.income, expense: expected.expense, sumDelta: net,
+        opening: real - net, balance: real, state: 'done' });
+      assert.deepEqual(report, { state: 'done', count: n, all: n, sum: net, opening: real - net, balance: real, diff: net, ok: true });
+      assert.equal('backupSha256' in (await stored(MARKER)), false);
     });
+  }
+
+  test('runMigration reports progress per batch', async () => {
+    await seedOld(120);
+    const progress = [];
+    await runMigration({ repo: repoFor('alice'), realBalance: 1, batchSize: 50, onProgress: (p) => progress.push(p.done) });
+    assert.deepEqual(progress, [50, 100, 120]);
   });
 
-  test('runMigration refuses to start if the data changed after the backup', async () => {
-    await seedOld(10);
-    const repo = repoFor('alice');
-    const { sha256 } = await verifyBackup(repo, 'alice', await backupText(repo));
-    await seed('users/alice/transactions/late', { date: '2026-11-20', type: 'expense', amount: 1 });
-    await assert.rejects(runMigration(repo, { uid: 'alice', backupSha256: sha256, realBalance: 0 }),
-      (err) => err.code === 'stale-backup');
-    assert.equal((await snapshot()).state, 'none');
+  test('startMigration writes the marker and Principal without a hash', async () => {
+    await repoFor('alice').startMigration();
+    const marker = await stored(MARKER);
+    assert.deepEqual(Object.keys(marker).sort(), ['accountId', 'startedAt', 'state']);
+    assert.equal(marker.state, 'running');
+    assert.deepEqual(await stored(ACCOUNT), EMPTY_ACCOUNT);
+  });
+
+  for (const withHash of [true, false]) {
+    test(`resumes a running marker ${withHash ? 'with' : 'without'} a hash`, async () => {
+      const before = await seedOld(30);
+      await seedRunning({ withHash });
+      const report = await runMigration({ repo: repoFor('alice'), realBalance: 500, batchSize: 10 });
+      const net = before.income - before.expense;
+      assert.deepEqual(report, { state: 'done', count: 30, all: 30, sum: net, opening: 500 - net, balance: 500, diff: net, ok: true });
+      assert.equal((await stored(MARKER)).state, 'done');
+      assert.equal('backupSha256' in (await stored(MARKER)), withHash);
+    });
+  }
+
+  test('resumes when every movement is migrated but the marker is still running', async () => {
+    await seedRunning();
+    const v2 = (type, amount) => ({ date: '2026-11-02', type, amount, categoryId: null, description: '', accountId: P, delta: type === 'income' ? amount : -amount });
+    await seed('users/alice/transactions/a', v2('income', 1000));
+    await seed('users/alice/transactions/b', v2('expense', 300));
+    const report = await runMigration({ repo: repoFor('alice'), realBalance: 900 });
+    assert.deepEqual(report, { state: 'done', count: 2, all: 2, sum: 700, opening: 200, balance: 900, diff: 700, ok: true });
   });
 
   test('an interrupted migration resumes where it stopped', async () => {
     const before = await seedOld(90);
     const repo = repoFor('alice');
-    const { sha256 } = await verifyBackup(repo, 'alice', await backupText(repo));
     const stop = new Error('stop');
-    await assert.rejects(runMigration(repo, {
-      uid: 'alice', backupSha256: sha256, realBalance: 500, batchSize: 40,
+    await assert.rejects(runMigration({
+      repo, realBalance: 500, batchSize: 40,
       onProgress: ({ done }) => { if (done >= 40) throw stop; },
     }), stop);
     const mid = await snapshot();
     assert.deepEqual([mid.count, mid.old, mid.opening, mid.balance, mid.state], [90, 50, 0, 0, 'running']);
-    // Resume (no backup needed once running).
-    const report = await runMigration(repo, { uid: 'alice', realBalance: 500, batchSize: 40 });
+    const report = await runMigration({ repo, realBalance: 500, batchSize: 40 });
     assert.equal(report.ok, true);
     assert.equal(report.sum, before.income - before.expense);
     assert.equal(report.opening, 500 - report.sum);
@@ -313,12 +319,9 @@ describe('migration (js/migration.js on the emulator)', () => {
 
   test('two clients at once count every movement once', async () => {
     const before = await seedOld(150);
-    const a = repoFor('alice');
-    const b = repoFor('alice');
-    const { sha256 } = await verifyBackup(a, 'alice', await backupText(a));
     const [ra, rb] = await Promise.all([
-      runMigration(a, { uid: 'alice', backupSha256: sha256, realBalance: 1000, batchSize: 20 }),
-      runMigration(b, { uid: 'alice', backupSha256: sha256, realBalance: 1000, batchSize: 20 }),
+      runMigration({ repo: repoFor('alice'), realBalance: 1000, batchSize: 20 }),
+      runMigration({ repo: repoFor('alice'), realBalance: 1000, batchSize: 20 }),
     ]);
     const net = before.income - before.expense;
     for (const r of [ra, rb]) assert.deepEqual(r, { state: 'done', count: 150, all: 150, sum: net, opening: 1000 - net, balance: 1000, diff: net, ok: true });
@@ -327,16 +330,15 @@ describe('migration (js/migration.js on the emulator)', () => {
   test('a re-run after done changes nothing', async () => {
     await seedOld(30);
     const repo = repoFor('alice');
-    const { sha256 } = await verifyBackup(repo, 'alice', await backupText(repo));
-    const first = await runMigration(repo, { uid: 'alice', backupSha256: sha256, realBalance: 777 });
-    const again = await runMigration(repo, { uid: 'alice', backupSha256: sha256, realBalance: 999 });
+    const first = await runMigration({ repo, realBalance: 777 });
+    const again = await runMigration({ repo, realBalance: 999 });
     assert.deepEqual(again, first);
     assert.equal((await snapshot()).balance, 777);
   });
 
   test('migrateAll halves the batch and retries when a batch is rejected', async () => {
     await seedOld(25);
-    await repoFor('alice').startMigration({ backupSha256: 'c'.repeat(64) });
+    await repoFor('alice').startMigration();
     const real = repoFor('alice');
     const sizes = [];
     // Rejects batches over 6, the way a rules limit would.
@@ -354,10 +356,29 @@ describe('migration (js/migration.js on the emulator)', () => {
     assert.equal((await snapshot()).old, 0);
   });
 
+  test('a rejected movement stops the run with code, step and movement id, and writes nothing else', async () => {
+    // A malformed old document (type neither income nor expense): the rules refuse its delta.
+    await seed('users/alice/transactions/bad-1', { date: '2026-11-02', type: 'bogus', amount: 100 });
+    const err = await runMigration({ repo: repoFor('alice'), realBalance: 0 }).then(() => null, (e) => e);
+    assert.ok(err, 'rejects');
+    assert.equal(err.code, 'permission-denied');
+    assert.equal(err.step, 'lote');
+    assert.equal(err.movementId, 'bad-1');
+    assert.deepEqual(await stored('users/alice/transactions/bad-1'), { date: '2026-11-02', type: 'bogus', amount: 100 });
+    assert.deepEqual(await stored(ACCOUNT), EMPTY_ACCOUNT);
+    assert.equal((await stored(MARKER)).state, 'running');
+  });
+
+  test('a failure starting carries step inicio', async () => {
+    const err = await runMigration({ repo: repoFor('carol'), realBalance: 0 }).then(() => null, (e) => e);
+    assert.equal(err.code, 'permission-denied');
+    assert.equal(err.step, 'inicio');
+  });
+
   test('finishMigration refuses while old movements remain', async () => {
     await seedOld(5);
     const repo = repoFor('alice');
-    await repo.startMigration({ backupSha256: 'd'.repeat(64) });
+    await repo.startMigration();
     await assert.rejects(finishMigration(repo, { realBalance: 0 }), (err) => err.code === 'not-ready');
     assert.equal((await migrationReport(repo)).state, 'running');
   });
@@ -382,7 +403,7 @@ describe('seed script (emulator only)', () => {
 
   test('writes through the emulator in commits of up to 500, and refuses a non-local host', async () => {
     const out = execFileSync(process.execPath, ['scripts/seed.mjs', 'alice', '600', '3'], { cwd: FIREBASE_DIR, encoding: 'utf8' });
-    const { transactions } = await repoFor('alice').exportData();
+    const { transactions } = await snapshotDocs();
     const sum = (type) => transactions.reduce((s, t) => s + (t.type === type ? t.amount : 0), 0);
     const expected = totals(legacyMovements({ count: 600, months: 3, today: '2026-11-22' }));
     assert.deepEqual({ count: transactions.length, income: sum('income'), expense: sum('expense') }, expected);

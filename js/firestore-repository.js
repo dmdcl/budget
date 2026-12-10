@@ -99,9 +99,9 @@ export function createFirestoreRepository(db, uid) {
     async getMigration() {
       return readMarker(await getDocFromServer(marker));
     },
-    async startMigration({ backupSha256 }) {
+    async startMigration() {
       const batch = writeBatch(db);
-      batch.set(marker, { state: 'running', accountId: PRINCIPAL_ID, backupSha256, startedAt: serverTimestamp() });
+      batch.set(marker, { state: 'running', accountId: PRINCIPAL_ID, startedAt: serverTimestamp() });
       batch.set(doc(accounts, PRINCIPAL_ID), PRINCIPAL);
       await batch.commit();
     },
@@ -155,21 +155,7 @@ export function createFirestoreRepository(db, uid) {
     async deleteCategory(id) {
       await deleteDoc(doc(categories, id));
     },
-
-    // Todo lo del usuario tal como está guardado, leído del servidor (no de la
-    // caché; sin conexión falla).
-    async exportData() {
-      const [acc, tx, cats, sets] = await Promise.all(
-        [accounts, transactions, categories, settings].map((c) => getDocsFromServer(c)),
-      );
-      return { accounts: rawDocs(acc), transactions: rawDocs(tx), categories: rawDocs(cats), settings: rawDocs(sets) };
-    },
   };
-}
-
-// { id, ...campos } sin filtrar: el respaldo guarda cada documento tal cual.
-function rawDocs(snap) {
-  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
 function readMarker(snap) {

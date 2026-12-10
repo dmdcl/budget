@@ -1,7 +1,6 @@
 // Punto de entrada de la app (budget.dirgo.cloud). Guardia de sesión: hasta
 // saber el estado de la sesión solo se ve "Cargando…"; sin sesión, solo el login.
 import { onUserChanged, signInWithGoogle, signOut } from './auth.js';
-import { createBackup, downloadText } from './backup.js';
 import { db } from './firebase.js';
 import { createFirestoreRepository } from './firestore-repository.js';
 import { renderMigration, startMigrationPanel, stopMigrationPanel } from './migration-panel.js';
@@ -11,8 +10,6 @@ const signinBtn = document.getElementById('signin-btn');
 const signoutBtn = document.getElementById('signout-btn');
 const signinError = document.getElementById('signin-error');
 const userEmail = document.getElementById('user-email');
-const backupBtn = document.getElementById('backup-btn');
-const backupStatus = document.getElementById('backup-status');
 
 // Aviso para la vista de login que debe sobrevivir al cierre de sesión.
 let loginNotice = '';
@@ -41,11 +38,10 @@ onUserChanged((user) => {
   loginNotice = '';
   userEmail.textContent = user ? user.email ?? user.uid : '';
   session = user ? { uid: user.uid, repo: createFirestoreRepository(db, user.uid) } : null;
-  backupStatus.textContent = '';
   stopWatchers();
   if (session) {
     startTransactions(session.repo, { onDenied: denyAccess });
-    startMigrationPanel({ repo: session.repo, uid: session.uid, exportBackup });
+    startMigrationPanel({ repo: session.repo, uid: session.uid });
     watchMigration(session);
   } else {
     stopTransactions();
@@ -93,36 +89,6 @@ function watchMigration({ uid, repo }) {
     console.error(err);
   });
 }
-
-// Respaldo: se arma en el navegador con datos del servidor y se descarga como
-// archivo local; no se sube nada. Lo usan el botón de abajo y el panel de migración.
-let exporting = false;
-async function exportBackup(statusEl) {
-  if (!session || exporting) return;
-  const { uid, repo } = session;
-  exporting = true;
-  statusEl.textContent = 'Preparando el respaldo…';
-  try {
-    const { name, text, summary } = await createBackup(repo, uid);
-    if (session?.uid !== uid) return; // Cerró sesión mientras tanto: no descargar.
-    downloadText(name, text);
-    statusEl.textContent =
-      `Descargado: ${name} (${summary.transactions.count} movimientos). Guárdalo en un lugar seguro.`;
-  } catch (err) {
-    console.error(err);
-    if (session?.uid === uid) {
-      statusEl.textContent = 'No se pudo crear el respaldo. Revisa tu conexión e inténtalo de nuevo.';
-    }
-  } finally {
-    exporting = false;
-  }
-}
-
-backupBtn.addEventListener('click', async () => {
-  backupBtn.disabled = true;
-  await exportBackup(backupStatus);
-  backupBtn.disabled = false;
-});
 
 signinBtn.addEventListener('click', async () => {
   signinError.hidden = true;

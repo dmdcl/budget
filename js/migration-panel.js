@@ -1,8 +1,7 @@
-// Panel "PASAR A CUENTAS" (A1c): respaldo -> elegirlo de vuelta y verificarlo
-// -> saldo real -> revisión -> MIGRAR, y la revisión final con datos del
-// servidor. La lógica está en migration.js; aquí solo el DOM.
+// Panel "PASAR A CUENTAS" (A1c): saldo real -> MIGRAR / CONTINUAR, y la
+// revisión final con datos del servidor. La lógica está en migration.js; aquí solo el DOM.
 import { formatMXN, parseCents } from './money.js';
-import { migrationPreview, migrationReport, runMigration, verifyBackup } from './migration.js';
+import { migrationReport, runMigration } from './migration.js';
 
 const $ = (id) => document.getElementById(id);
 const panel = $('mig-panel');
@@ -10,12 +9,7 @@ const title = $('mig-title');
 const intro = $('mig-intro');
 const steps = $('mig-steps');
 const actions = $('mig-actions');
-const stepBackup = $('mig-step-backup');
-const stepFile = $('mig-step-file');
 const stepBalance = $('mig-step-balance');
-const exportBtn = $('mig-export');
-const exportStatus = $('mig-export-status');
-const fileInput = $('mig-file');
 const balanceInput = $('mig-balance');
 const review = $('mig-review');
 const runBtn = $('mig-run');
@@ -23,24 +17,19 @@ const closeBtn = $('mig-close');
 const statusEl = $('mig-status');
 const errorEl = $('mig-error');
 
-let session = null; // { repo, uid, exportBackup }
+let session = null; // { repo, uid }
 let state = 'none'; // Estado del marcador: none | running | done | rules-missing.
-let verified = null; // { sha256, summary } del respaldo elegido y verificado.
 let busy = false;
 let result = null; // Revisión final de esta sesión.
 
 /**
- * @param {{ repo: import('./repository.js').Repository, uid: string,
- *   exportBackup: (statusEl: HTMLElement) => Promise<void> }} options
+ * @param {{ repo: import('./repository.js').Repository, uid: string }} options
  */
 export function startMigrationPanel(options) {
   session = options;
-  verified = null;
   result = null;
   busy = false;
-  fileInput.value = '';
   balanceInput.value = '';
-  exportStatus.textContent = '';
   setStatus('');
   showError('');
   renderMigration('none');
@@ -71,17 +60,15 @@ export function renderMigration(next) {
       + 'retoma donde se quedó.',
     done: 'Tus movimientos ya están en la cuenta «Principal».',
   }[state];
-  stepBackup.hidden = state !== 'none';
-  stepFile.hidden = state !== 'none';
   stepBalance.hidden = !migrating || !!result;
   runBtn.hidden = !migrating || !!result;
   runBtn.textContent = state === 'running' ? 'CONTINUAR' : 'MIGRAR';
   closeBtn.hidden = !result;
-  steps.hidden = stepBackup.hidden && stepFile.hidden && stepBalance.hidden;
+  steps.hidden = stepBalance.hidden;
   actions.hidden = runBtn.hidden && closeBtn.hidden;
-  for (const el of [exportBtn, fileInput, balanceInput]) el.disabled = busy;
+  balanceInput.disabled = busy;
   if (result) renderResult();
-  else renderPreview();
+  else renderReady();
 }
 
 function setStatus(text) {
@@ -97,24 +84,10 @@ function realBalance() {
   return parseCents(balanceInput.value, { signed: true });
 }
 
-// Revisión antes de migrar: del respaldo verificado y el saldo real.
-function renderPreview() {
-  const real = realBalance();
-  const ready = state === 'running' ? real !== null : !!verified && real !== null;
-  runBtn.disabled = busy || !ready;
-  if (state !== 'none' || !verified) {
-    review.hidden = true;
-    return;
-  }
-  const p = migrationPreview(verified.summary, real ?? 0);
-  fillReview([
-    ['MOVIMIENTOS', String(p.count)],
-    ['INGRESOS', formatMXN(p.income)],
-    ['GASTOS', formatMXN(p.expense)],
-    ['INGRESOS − GASTOS', formatMXN(p.net)],
-    ['SALDO REAL HOY', real === null ? '—' : formatMXN(p.realBalance)],
-    ['SALDO INICIAL (CALCULADO)', real === null ? '—' : formatMXN(p.opening)],
-  ]);
+// MIGRAR / CONTINUAR se activa con un saldo real válido.
+function renderReady() {
+  runBtn.disabled = busy || realBalance() === null;
+  review.hidden = true;
 }
 
 // Revisión final: todo leído del servidor.
@@ -142,35 +115,7 @@ function fillReview(rows) {
   review.hidden = false;
 }
 
-exportBtn.addEventListener('click', () => session?.exportBackup(exportStatus));
-
-fileInput.addEventListener('change', async () => {
-  const file = fileInput.files?.[0];
-  verified = null;
-  showError('');
-  renderPreview();
-  if (!file || !session) return;
-  const { repo, uid } = session;
-  setStatus('Verificando el respaldo contra tus datos…');
-  try {
-    const check = await verifyBackup(repo, uid, await file.text());
-    if (session?.uid !== uid) return;
-    if (!check.ok) {
-      setStatus('');
-      showError(check.reason);
-    } else {
-      verified = { sha256: check.sha256, summary: check.summary };
-      setStatus(`Respaldo verificado: ${check.summary.transactions.count} movimientos, idéntico a tus datos.`);
-    }
-  } catch (err) {
-    console.error(err);
-    setStatus('');
-    showError('No se pudo verificar el respaldo. Revisa tu conexión e inténtalo de nuevo.');
-  }
-  renderPreview();
-});
-
-balanceInput.addEventListener('input', renderPreview);
+balanceInput.addEventListener('input', renderReady);
 
 runBtn.addEventListener('click', async () => {
   const real = realBalance();
@@ -181,22 +126,19 @@ runBtn.addEventListener('click', async () => {
   renderMigration(state);
   setStatus('Migrando… no cierres esta pestaña.');
   try {
-    const report = await runMigration(repo, {
-      uid,
-      backupSha256: verified?.sha256,
+    const report = await runMigration({
+      repo,
       realBalance: real,
       onProgress: ({ done, total }) => setStatus(`Migrando… ${done} de ${total} movimientos.`),
     });
     if (session?.uid !== uid) return;
     result = report;
     setStatus(report.ok ? 'Listo. Recarga las demás pestañas y dispositivos.' : '');
-    if (!report.ok) showError('La migración terminó pero los números no cuadran. No borres tu respaldo.');
+    if (!report.ok) showError('La migración terminó pero los números no cuadran.');
   } catch (err) {
-    console.error(err);
+    console.error('Migración fallida:', err);
     setStatus('');
-    showError(err?.code === 'stale-backup' || err?.code === 'not-ready'
-      ? err.message
-      : 'No se pudo completar la migración. Revisa tu conexión y vuelve a intentarlo: retoma donde se quedó.');
+    showError(err?.code === 'not-ready' ? err.message : failureText(err));
   } finally {
     busy = false;
     if (session?.uid === uid) {
@@ -211,6 +153,15 @@ runBtn.addEventListener('click', async () => {
     }
   }
 });
+
+// Solo el código de Firestore, el paso y, si aplica, el id del movimiento:
+// nunca datos.
+function failureText(err) {
+  const step = err?.step ?? 'desconocido';
+  const movement = err?.movementId ? `, movimiento: ${err.movementId}` : '';
+  return `No se pudo completar la migración (código: ${err?.code ?? 'desconocido'}, paso: ${step}${movement}). `
+    + 'Vuelve a intentarlo: retoma donde se quedó.';
+}
 
 closeBtn.addEventListener('click', () => {
   result = null;

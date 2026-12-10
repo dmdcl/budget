@@ -46,15 +46,6 @@
  */
 
 /**
- * @typedef {Object} BackupData  Documentos del usuario tal como están guardados,
- *   cada uno como { id, ...campos }.
- * @property {Array<{ id: string }>} accounts
- * @property {Array<{ id: string }>} transactions
- * @property {Array<{ id: string }>} categories
- * @property {Array<{ id: string }>} settings
- */
-
-/**
  * @typedef {Object} Repository
  * @property {(month: string, onChange: (items: Transaction[]) => void, onError: (err: Error) => void) => () => void} watchTransactions
  *   Escucha los movimientos del mes 'YYYY-MM', del más reciente al más antiguo:
@@ -72,7 +63,7 @@
  *   AJUSTAR SALDO: suma `change` a opening y a balance a la vez.
  * @property {(onChange: (m: Migration) => void, onError: (err: Error) => void) => () => void} watchMigration
  * @property {() => Promise<Migration>} getMigration  Leído del servidor.
- * @property {(m: { backupSha256: string }) => Promise<void>} startMigration
+ * @property {() => Promise<void>} startMigration
  *   Crea el marcador (running) y la cuenta Principal vacía en un lote.
  * @property {() => Promise<Array<{ id: string, type: EntryType, amount: number }>>} listOldTransactions
  *   Movimientos sin cuenta, leídos del servidor, ordenados por id.
@@ -86,9 +77,6 @@
  * @property {(data: Omit<Category, 'id'>) => Promise<string>} addCategory  Devuelve el id nuevo.
  * @property {(id: string, data: Omit<Category, 'id'>) => Promise<void>} updateCategory
  * @property {(id: string) => Promise<void>} deleteCategory
- * @property {() => Promise<BackupData>} exportData
- *   Todos los documentos del usuario, leídos del servidor (falla sin conexión),
- *   para el respaldo JSON (backup.js).
  */
 
 export {};
