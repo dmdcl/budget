@@ -1,9 +1,11 @@
-// Unit tests for the budget app's pure logic (js/, no DOM, no Firebase).
+// Unit tests for the budget app's pure logic (js/, no DOM, no Firebase calls).
 // They don't need the emulator; npm test runs them with the rules tests.
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { BACKUP_FORMAT, buildBackup, canonicalJSON, parseBackup, sha256Hex } from '../../js/backup.js';
 import { shiftMonth, timestampMX, todayMX } from '../../js/dates.js';
+import { deltaOf, formatMXN, MAX_CENTS, parseCents } from '../../js/money.js';
+import { migrationPreview } from '../../js/migration.js';
 
 describe('todayMX: the date in America/Mexico_City', () => {
   test('uses the Mexico City date, not the UTC date', () => {
@@ -112,5 +114,39 @@ describe('backup file', () => {
     await rejects(JSON.stringify({ ...file, version: 2 }));
     await rejects(JSON.stringify({ ...file, data: { ...file.data, categories: undefined } }));
     await rejects(JSON.stringify({ ...file, summary: { ...file.summary, transactions: { count: 9, income: 0, expense: 0 } } }));
+  });
+});
+
+describe('money', () => {
+  test('parseCents reads pesos with up to 2 decimals as whole cents, > 0 by default', () => {
+    assert.equal(parseCents('1,234.5'), 123450);
+    assert.equal(parseCents(' 12 '), 1200);
+    assert.equal(parseCents('0.07'), 7);
+    assert.equal(parseCents('$99.99'), 9999);
+    for (const bad of ['', '0', '0.00', '-5', '1.234', 'abc', '1e3', '12.']) assert.equal(parseCents(bad), null, bad);
+    assert.equal(parseCents(String(MAX_CENTS / 100)), MAX_CENTS);
+    assert.equal(parseCents(String(MAX_CENTS / 100 + 1)), null);
+  });
+
+  test('parseCents with signed: true also takes 0 and negative balances', () => {
+    assert.equal(parseCents('0', { signed: true }), 0);
+    assert.equal(parseCents('-1,500.25', { signed: true }), -150025);
+    assert.equal(parseCents('--1', { signed: true }), null);
+  });
+
+  test('deltaOf: +amount for income, -amount for expense; formatMXN', () => {
+    assert.equal(deltaOf('income', 500), 500);
+    assert.equal(deltaOf('expense', 500), -500);
+    assert.equal(formatMXN(123450), '$1,234.50');
+    assert.equal(formatMXN(-150025), '-$1,500.25');
+  });
+});
+
+describe('migrationPreview', () => {
+  test('the opening balance is the real balance minus income - expense', () => {
+    const summary = { transactions: { count: 3, income: 1000000, expense: 250000 } };
+    assert.deepEqual(migrationPreview(summary, 1500000),
+      { count: 3, income: 1000000, expense: 250000, net: 750000, realBalance: 1500000, opening: 750000 });
+    assert.equal(migrationPreview(summary, 0).opening, -750000);
   });
 });

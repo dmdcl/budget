@@ -67,14 +67,57 @@
           </div>
         </div>
 
+        <!-- Migración a cuentas (A1c): js/migration-panel.js. Oculto tras migrar. -->
+        <section class="mig" id="mig-panel" hidden aria-labelledby="mig-title">
+          <h2 class="tx__subtitle" id="mig-title">PASAR A CUENTAS</h2>
+          <p class="budget__text" id="mig-intro"></p>
+          <div class="mig__steps" id="mig-steps">
+            <div class="mig__step" id="mig-step-backup">
+              <p class="tx__field">1. EXPORTA UN RESPALDO Y GUÁRDALO</p>
+              <button class="budget__btn" id="mig-export" type="button">EXPORTAR RESPALDO</button>
+              <p class="budget__text" id="mig-export-status" role="status"></p>
+            </div>
+            <label class="tx__field mig__step" id="mig-step-file">2. ELIGE ESE RESPALDO
+              <input class="tx__input" id="mig-file" type="file" accept=".json,application/json" />
+            </label>
+            <label class="tx__field mig__step" id="mig-step-balance">3. SALDO REAL DE HOY EN «PRINCIPAL» (MXN)
+              <input class="tx__input" id="mig-balance" type="text" inputmode="decimal" placeholder="0.00" autocomplete="off" />
+            </label>
+          </div>
+          <dl class="mig__review" id="mig-review" hidden></dl>
+          <div class="tx__actions" id="mig-actions">
+            <button class="budget__btn" id="mig-run" type="button" disabled>MIGRAR</button>
+            <button class="budget__btn" id="mig-close" type="button" hidden>LISTO</button>
+          </div>
+          <p class="budget__text" id="mig-status" role="status"></p>
+          <p class="budget__error" id="mig-error" role="alert" hidden></p>
+        </section>
+
         <dl class="tx__totals">
           <div><dt>INGRESOS</dt><dd id="total-income"></dd></div>
           <div><dt>GASTOS</dt><dd id="total-expense"></dd></div>
-          <div><dt>BALANCE</dt><dd id="total-net"></dd></div>
+          <div><dt>NETO DEL MES</dt><dd id="total-net"></dd></div>
+          <div>
+            <dt>SALDO GENERAL</dt><dd id="total-balance">—</dd>
+            <button class="tx__link" id="adjust-btn" type="button" hidden>AJUSTAR</button>
+          </div>
         </dl>
 
+        <!-- AJUSTAR SALDO: mueve saldo inicial y saldo juntos (js/transactions.js) -->
+        <form class="tx__adjust" id="adjust-form" hidden novalidate>
+          <label class="tx__field">SALDO REAL DE «PRINCIPAL» (MXN)
+            <input class="tx__input" name="balance" type="text" inputmode="decimal" autocomplete="off" required />
+          </label>
+          <div class="tx__actions">
+            <button class="budget__btn" type="submit">GUARDAR</button>
+            <button class="budget__btn" type="button" id="adjust-cancel">CANCELAR</button>
+          </div>
+          <p class="budget__error" id="adjust-error" role="alert" hidden></p>
+        </form>
+
         <div class="tx__layout">
-          <form class="tx__form" id="tx-form" novalidate>
+          <p class="budget__text tx__readonly" id="tx-readonly" hidden></p>
+          <form class="tx__form" id="tx-form" hidden novalidate>
             <h2 class="tx__subtitle" id="tx-form-title">NUEVO MOVIMIENTO</h2>
             <label class="tx__field">FECHA
               <input class="tx__input" name="date" type="date" required />

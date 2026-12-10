@@ -1,6 +1,9 @@
-// Movimientos del mes: lista, totales y formulario para agregar / editar / borrar.
-// Solo habla con un Repository (repository.js), nunca con Firestore directo.
+// Movimientos del mes: lista, totales, saldo general y formulario para agregar
+// / editar / borrar. Solo habla con un Repository (repository.js), nunca con
+// Firestore directo. Hasta migrar a cuentas (o si faltan las reglas nuevas)
+// es de solo lectura.
 import { shiftMonth, todayMX } from './dates.js';
+import { formatMXN, parseCents } from './money.js';
 
 const $ = (id) => document.getElementById(id);
 const monthLabel = $('month-label');
@@ -11,18 +14,24 @@ const cancelBtn = $('tx-cancel');
 const errorEl = $('tx-error');
 const emptyEl = $('tx-empty');
 const list = $('tx-list');
-const totals = { income: $('total-income'), expense: $('total-expense'), net: $('total-net') };
+const readonlyEl = $('tx-readonly');
+const totals = { income: $('total-income'), expense: $('total-expense'), net: $('total-net'), balance: $('total-balance') };
+const adjustBtn = $('adjust-btn');
+const adjustForm = $('adjust-form');
+const adjustCancel = $('adjust-cancel');
+const adjustError = $('adjust-error');
 
-const money = new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' });
 const monthName = new Intl.DateTimeFormat('es-MX', { month: 'long', year: 'numeric' });
-const MAX_CENTS = 100000000000; // Mismo límite que firestore.rules.
 
 /** @type {import('./repository.js').Repository | null} */
 let repo = null;
-let editingId = null;
+let editing = null; // Movimiento en edición, tal como estaba.
 let month = ''; // Mes visible, 'YYYY-MM'.
 let unwatch = null; // Deja de escuchar el mes visible.
 let onDenied = null;
+let items = []; // Última lista del mes, para volver a pintarla si cambia el modo.
+let accountId = null; // Cuenta donde se escribe; null = solo lectura.
+let account = null; // Saldo general (cuenta Principal), o null.
 
 /**
  * @param {import('./repository.js').Repository} repository
@@ -33,6 +42,8 @@ export function startTransactions(repository, options = {}) {
   repo = repository;
   onDenied = options.onDenied ?? null;
   setMonth(todayMX().slice(0, 7));
+  setAccess(null, '');
+  setAccount(null);
   resetForm();
   watch();
 }
@@ -40,9 +51,41 @@ export function startTransactions(repository, options = {}) {
 export function stopTransactions() {
   repo = null;
   stopWatching();
+  items = [];
   list.replaceChildren();
+  setAccess(null, '');
+  setAccount(null);
   resetForm();
   showError('');
+}
+
+/**
+ * Modo de escritura. Con `writeAccountId` se agregan, editan y borran
+ * movimientos en esa cuenta; con null la vista es de solo lectura y `note`
+ * explica por qué.
+ */
+export function setAccess(writeAccountId, note) {
+  accountId = writeAccountId;
+  form.hidden = !accountId;
+  readonlyEl.textContent = note;
+  readonlyEl.hidden = !!accountId || !note;
+  if (!accountId) {
+    resetForm();
+    hideAdjust();
+  }
+  render(items);
+  renderBalance();
+}
+
+/** Saldo general: la cuenta Principal, o null antes de migrar. */
+export function setAccount(value) {
+  account = value;
+  renderBalance();
+}
+
+function renderBalance() {
+  totals.balance.textContent = account ? formatMXN(account.balance) : '—';
+  adjustBtn.hidden = !(account && accountId);
 }
 
 // Etiqueta en español sin depender del idioma del navegador: 'Noviembre de 2026'.
@@ -54,21 +97,13 @@ function setMonth(value) {
   monthLabel.dataset.month = value;
 }
 
-// '1,234.5' -> 123450 centavos; null si no es un monto válido.
-function parseCents(text) {
-  const m = text.trim().replace(/,/g, '').match(/^(\d+)(?:\.(\d{1,2}))?$/);
-  if (!m) return null;
-  const cents = Number(m[1]) * 100 + Number((m[2] ?? '').padEnd(2, '0'));
-  return cents > 0 && cents <= MAX_CENTS ? cents : null;
-}
-
 function showError(message) {
   errorEl.textContent = message;
   errorEl.hidden = !message;
 }
 
 function resetForm() {
-  editingId = null;
+  editing = null;
   form.reset();
   // Sin fechas futuras (en hora de la Ciudad de México). En un mes pasado, el día 1.
   const today = todayMX();
@@ -97,7 +132,8 @@ function stopWatching() {
   unwatch = null;
 }
 
-function render(items) {
+function render(next) {
+  items = next;
   let income = 0;
   let expense = 0;
   list.replaceChildren(...items.map((tx) => {
@@ -113,15 +149,15 @@ function render(items) {
     desc.textContent = tx.description || (tx.type === 'income' ? 'Ingreso' : 'Gasto');
     const amount = document.createElement('span');
     amount.className = `tx__amount tx__amount--${tx.type}`;
-    amount.textContent = `${tx.type === 'income' ? '+' : '−'}${money.format(tx.amount / 100)}`;
-    const edit = button('EDITAR', () => startEdit(tx));
-    const del = button('BORRAR', () => remove(tx));
-    li.append(date, desc, amount, edit, del);
+    amount.textContent = `${tx.type === 'income' ? '+' : '−'}${formatMXN(tx.amount)}`;
+    li.append(date, desc, amount);
+    if (accountId) li.append(button('EDITAR', () => startEdit(tx)), button('BORRAR', () => remove(tx)));
+    else li.classList.add('tx__item--readonly');
     return li;
   }));
-  totals.income.textContent = money.format(income / 100);
-  totals.expense.textContent = money.format(expense / 100);
-  totals.net.textContent = money.format((income - expense) / 100);
+  totals.income.textContent = formatMXN(income);
+  totals.expense.textContent = formatMXN(expense);
+  totals.net.textContent = formatMXN(income - expense);
   emptyEl.hidden = items.length > 0;
 }
 
@@ -135,7 +171,7 @@ function button(label, onClick) {
 }
 
 function startEdit(tx) {
-  editingId = tx.id;
+  editing = tx;
   form.elements.date.value = tx.date;
   form.elements.type.value = tx.type;
   form.elements.amount.value = (tx.amount / 100).toFixed(2);
@@ -148,11 +184,11 @@ function startEdit(tx) {
 }
 
 async function remove(tx) {
-  if (!repo || !confirm(`¿Borrar el movimiento del ${tx.date} por ${money.format(tx.amount / 100)}?`)) return;
+  if (!repo || !accountId || !confirm(`¿Borrar el movimiento del ${tx.date} por ${formatMXN(tx.amount)}?`)) return;
   showError('');
   try {
-    await repo.deleteTransaction(tx.id);
-    if (editingId === tx.id) resetForm();
+    await repo.deleteTransaction(tx.id, tx);
+    if (editing?.id === tx.id) resetForm();
   } catch (err) {
     console.error(err);
     showError('No se pudo borrar el movimiento.');
@@ -161,7 +197,7 @@ async function remove(tx) {
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (!repo) return;
+  if (!repo || !accountId) return;
   const f = form.elements;
   const amount = parseCents(f.amount.value);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date.value)) return showError('Elige una fecha.');
@@ -174,11 +210,12 @@ form.addEventListener('submit', async (e) => {
     amount,
     categoryId: null, // Categorías: módulo 4.
     description: f.description.value.trim().slice(0, 200),
+    accountId,
   };
   showError('');
   submitBtn.disabled = true;
   try {
-    if (editingId) await repo.updateTransaction(editingId, data);
+    if (editing) await repo.updateTransaction(editing.id, data, editing);
     else await repo.addTransaction(data);
     // Muestra el mes del movimiento guardado; la lista se actualiza sola.
     const saved = data.date.slice(0, 7);
@@ -189,7 +226,9 @@ form.addEventListener('submit', async (e) => {
     resetForm();
   } catch (err) {
     console.error(err);
-    showError('No se pudo guardar el movimiento.');
+    showError(editing
+      ? 'No se pudo guardar el movimiento. Si cambió en otro dispositivo, vuelve a abrirlo e inténtalo de nuevo.'
+      : 'No se pudo guardar el movimiento.');
   } finally {
     submitBtn.disabled = false;
   }
@@ -199,10 +238,51 @@ cancelBtn.addEventListener('click', () => { resetForm(); showError(''); });
 
 function changeMonth(value) {
   setMonth(value);
-  if (!editingId) resetForm();
+  if (!editing) resetForm();
   showError('');
   watch();
 }
 
 $('month-prev').addEventListener('click', () => changeMonth(shiftMonth(month, -1)));
 $('month-next').addEventListener('click', () => changeMonth(shiftMonth(month, 1)));
+
+// ── AJUSTAR SALDO: corrige el saldo general (p. ej. un error al teclearlo).
+// Mueve saldo inicial y saldo juntos, sin tocar los movimientos.
+function hideAdjust() {
+  adjustForm.hidden = true;
+  adjustError.hidden = true;
+}
+
+adjustBtn.addEventListener('click', () => {
+  if (!account) return;
+  adjustForm.hidden = false;
+  adjustError.hidden = true;
+  adjustForm.elements.balance.value = (account.balance / 100).toFixed(2);
+  adjustForm.elements.balance.focus();
+});
+
+adjustCancel.addEventListener('click', hideAdjust);
+
+adjustForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!repo || !account || !accountId) return;
+  const real = parseCents(adjustForm.elements.balance.value, { signed: true });
+  const fail = (message) => {
+    adjustError.textContent = message;
+    adjustError.hidden = false;
+  };
+  if (real === null) return fail('Escribe el saldo con hasta 2 decimales (puede ser 0 o negativo).');
+  const change = real - account.balance;
+  if (change === 0) return fail('Es el mismo saldo: no hay nada que ajustar.');
+  const submit = adjustForm.querySelector('[type="submit"]');
+  submit.disabled = true;
+  try {
+    await repo.adjustBalance(account.id, change);
+    hideAdjust();
+  } catch (err) {
+    console.error(err);
+    fail('No se pudo ajustar el saldo. Revisa tu conexión e inténtalo de nuevo.');
+  } finally {
+    submit.disabled = false;
+  }
+});

@@ -15,11 +15,14 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   orderBy,
   query,
+  serverTimestamp,
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 
 const TX = { date: '2026-11-21', type: 'expense', amount: 12550, categoryId: 'food', description: 'Súper' };
@@ -205,4 +208,370 @@ describe('validation', () => {
       await assertFails(setDoc(doc(db('alice'), 'users/alice/categories/c1'), data));
     });
   }
+});
+
+// ── A1c: accounts and the migration marker ──
+// The marker users/{uid}/settings/migration goes none (absent) -> running ->
+// done. Principal is the account the migration creates.
+const P = 'principal';
+const SHA = 'a'.repeat(64);
+const MARKER = 'users/alice/settings/migration';
+const ACCOUNT = `users/alice/accounts/${P}`;
+const EMPTY_ACCOUNT = { name: 'Principal', kind: 'debit', opening: 0, balance: 0, archived: false, lastTxId: null };
+const NEW_TX = { ...TX, accountId: P, delta: -TX.amount }; // TX is an expense
+const INCOME_TX = { ...TX, type: 'income', amount: 500000, accountId: P, delta: 500000 };
+const startMarker = (extra = {}) =>
+  ({ state: 'running', accountId: P, backupSha256: SHA, startedAt: serverTimestamp(), ...extra });
+
+// Migration states, seeded with the rules off.
+async function seedRunning() {
+  await seed(MARKER, { state: 'running', accountId: P, backupSha256: SHA, startedAt: new Date('2026-12-01T12:00:00Z') });
+  await seed(ACCOUNT, EMPTY_ACCOUNT);
+}
+async function seedDone({ opening = 0, balance = 0, archived = false } = {}) {
+  await seed(MARKER, {
+    state: 'done', accountId: P, backupSha256: SHA, startedAt: new Date('2026-12-01T12:00:00Z'),
+    doneAt: new Date('2026-12-01T12:05:00Z'), migratedCount: 0, migratedSum: balance - opening,
+  });
+  await seed(ACCOUNT, { ...EMPTY_ACCOUNT, opening, balance, archived });
+}
+async function stored(path) {
+  let data;
+  await env.withSecurityRulesDisabled(async (ctx) => { data = (await getDoc(doc(ctx.firestore(), path))).data(); });
+  return data;
+}
+
+// The start batch: marker + empty account.
+function startBatch(fs, marker = startMarker(), account = EMPTY_ACCOUNT) {
+  const b = writeBatch(fs);
+  b.set(doc(fs, MARKER), marker);
+  b.set(doc(fs, ACCOUNT), account);
+  return b.commit();
+}
+// The finalize batch: account opening + balance, marker -> done.
+function finalizeBatch(fs, { opening, balance, count = 0, sum }) {
+  const b = writeBatch(fs);
+  b.update(doc(fs, ACCOUNT), { opening, balance });
+  b.update(doc(fs, MARKER), { state: 'done', doneAt: serverTimestamp(), migratedCount: count, migratedSum: sum });
+  return b.commit();
+}
+// A movement write plus its account update, the way the repository does it.
+function withBalance(fs, txId, change, write, account = ACCOUNT) {
+  const b = writeBatch(fs);
+  write(b);
+  b.update(doc(fs, account), { balance: increment(change), lastTxId: txId });
+  return b.commit();
+}
+const txRef = (fs, id) => doc(fs, `users/alice/transactions/${id}`);
+
+describe('migration start', () => {
+  test('creates the marker and the empty Principal account together in one batch', async () => {
+    await assertSucceeds(startBatch(db('alice')));
+    assert.equal((await stored(MARKER)).state, 'running');
+    assert.deepEqual(await stored(ACCOUNT), EMPTY_ACCOUNT);
+  });
+
+  test('rejects the marker without the account, or the account without the marker', async () => {
+    const alice = db('alice');
+    await assertFails(setDoc(doc(alice, MARKER), startMarker()));
+    await assertFails(setDoc(doc(alice, ACCOUNT), EMPTY_ACCOUNT));
+  });
+
+  test('rejects a second start once the marker exists', async () => {
+    await assertSucceeds(startBatch(db('alice')));
+    await assertFails(startBatch(db('alice')));
+    await assertFails(setDoc(doc(db('alice'), MARKER), startMarker()));
+  });
+
+  test('rejects a marker with a bad backupSha256, a client-set startedAt, or extra keys', async () => {
+    for (const marker of [
+      startMarker({ backupSha256: 'xyz' }),
+      startMarker({ backupSha256: 'A'.repeat(64) }),
+      startMarker({ startedAt: new Date('2026-12-01T00:00:00Z') }),
+      startMarker({ state: 'done' }),
+      startMarker({ note: 'x' }),
+    ]) {
+      await assertFails(startBatch(db('alice'), marker));
+    }
+  });
+
+  test("rejects a starting account that isn't empty, debit and unarchived", async () => {
+    for (const account of [
+      { ...EMPTY_ACCOUNT, opening: 100 },
+      { ...EMPTY_ACCOUNT, balance: 100 },
+      { ...EMPTY_ACCOUNT, kind: 'credit' },
+      { ...EMPTY_ACCOUNT, archived: true },
+      { ...EMPTY_ACCOUNT, lastTxId: 't1' },
+      { ...EMPTY_ACCOUNT, name: '' },
+    ]) {
+      await assertFails(startBatch(db('alice'), startMarker(), account));
+    }
+  });
+});
+
+describe('old shape (old app with the new rules)', () => {
+  test('before the migration, old-shape create, update and delete work as today', async () => {
+    const ref = txRef(db('alice'), 't1');
+    await assertSucceeds(setDoc(ref, TX));
+    await assertSucceeds(setDoc(ref, { ...TX, amount: 999 }));
+    await assertSucceeds(deleteDoc(ref));
+  });
+
+  test('once the marker exists, old-shape create, update, full rewrite and delete are denied', async () => {
+    for (const setState of [seedRunning, seedDone]) {
+      await env.clearFirestore();
+      await seed('allowlist/alice', { note: 'test' });
+      await setState();
+      await seed('users/alice/transactions/old', TX);
+      const alice = db('alice');
+      await assertFails(setDoc(txRef(alice, 't1'), TX));
+      await assertFails(updateDoc(txRef(alice, 'old'), { amount: 1 }));
+      await assertFails(setDoc(txRef(alice, 'old'), { ...TX, description: 'x' }));
+      await assertFails(deleteDoc(txRef(alice, 'old')));
+    }
+  });
+
+  test('new-shape movements are rejected before the migration is done', async () => {
+    await assertFails(setDoc(txRef(db('alice'), 't1'), NEW_TX));
+    await seedRunning();
+    const alice = db('alice');
+    await assertFails(withBalance(alice, 't1', NEW_TX.delta, (b) => b.set(txRef(alice, 't1'), NEW_TX)));
+  });
+});
+
+describe('migration run', () => {
+  test("an old movement gains only accountId (the marker's account) and the correct delta", async () => {
+    await seedRunning();
+    await seed('users/alice/transactions/e', TX);
+    await seed('users/alice/transactions/i', { date: TX.date, type: 'income', amount: 700 }); // no optional fields
+    const alice = db('alice');
+    await assertSucceeds(updateDoc(txRef(alice, 'e'), { accountId: P, delta: -TX.amount }));
+    await assertSucceeds(updateDoc(txRef(alice, 'i'), { accountId: P, delta: 700 }));
+    assert.deepEqual(await stored('users/alice/transactions/i'),
+      { date: TX.date, type: 'income', amount: 700, accountId: P, delta: 700 });
+  });
+
+  test('rejects a wrong delta, another account, or any other field changing', async () => {
+    await seedRunning();
+    await seed('users/alice/transactions/e', TX);
+    const ref = txRef(db('alice'), 'e');
+    await assertFails(updateDoc(ref, { accountId: P, delta: TX.amount }));
+    await assertFails(updateDoc(ref, { accountId: P, delta: 0 }));
+    await assertFails(updateDoc(ref, { accountId: 'other', delta: -TX.amount }));
+    await assertFails(updateDoc(ref, { accountId: P, delta: -1, amount: 1 }));
+    await assertFails(updateDoc(ref, { accountId: P, delta: -TX.amount, description: 'x' }));
+    await assertFails(updateDoc(ref, { accountId: P }));
+  });
+
+  test('rejects migrating an already migrated movement (second client)', async () => {
+    await seedRunning();
+    await seed('users/alice/transactions/e', TX);
+    await assertSucceeds(updateDoc(txRef(db('alice'), 'e'), { accountId: P, delta: -TX.amount }));
+    await assertFails(updateDoc(txRef(db('alice'), 'e'), { accountId: P, delta: -TX.amount }));
+  });
+
+  test('a batch of 500 migration updates commits', async () => {
+    await seedRunning();
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const b = writeBatch(ctx.firestore());
+      for (let i = 0; i < 500; i++) b.set(doc(ctx.firestore(), `users/alice/transactions/m${i}`), { ...TX, amount: 100 + i });
+      await b.commit();
+    });
+    const alice = db('alice');
+    const b = writeBatch(alice);
+    for (let i = 0; i < 500; i++) b.update(txRef(alice, `m${i}`), { accountId: P, delta: -(100 + i) });
+    await assertSucceeds(b.commit());
+  });
+
+  test('account balances can not change while running, except at finalize', async () => {
+    await seedRunning();
+    await seed('users/alice/transactions/e', TX);
+    const alice = db('alice');
+    await assertFails(updateDoc(doc(alice, ACCOUNT), { balance: 5 }));
+    await assertFails(updateDoc(doc(alice, ACCOUNT), { opening: 5, balance: 5 }));
+    await assertFails(withBalance(alice, 'e', -TX.amount,
+      (b) => b.update(txRef(alice, 'e'), { accountId: P, delta: -TX.amount })));
+  });
+});
+
+describe('migration finalize', () => {
+  test('sets opening and balance and marks done in one batch, with balance = opening + migratedSum', async () => {
+    await seedRunning();
+    await assertSucceeds(finalizeBatch(db('alice'), { opening: 150000, balance: 100000, count: 3, sum: -50000 }));
+    assert.deepEqual(await stored(ACCOUNT), { ...EMPTY_ACCOUNT, opening: 150000, balance: 100000 });
+    const marker = await stored(MARKER);
+    assert.equal(marker.state, 'done');
+    assert.equal(marker.migratedSum, -50000);
+  });
+
+  test('rejects finalize when balance is not opening + migratedSum', async () => {
+    await seedRunning();
+    await assertFails(finalizeBatch(db('alice'), { opening: 150000, balance: 100001, sum: -50000 }));
+    // The marker alone, with the account left at 0 / 0 and a nonzero sum.
+    await assertFails(updateDoc(doc(db('alice'), MARKER),
+      { state: 'done', doneAt: serverTimestamp(), migratedCount: 1, migratedSum: -50000 }));
+  });
+
+  test('rejects a second finalize, going back to running, or deleting the marker', async () => {
+    await seedDone({ opening: 100, balance: 100 });
+    const alice = db('alice');
+    await assertFails(finalizeBatch(alice, { opening: 0, balance: 0, sum: 0 }));
+    await assertFails(updateDoc(doc(alice, MARKER), { state: 'running' }));
+    await assertFails(deleteDoc(doc(alice, MARKER)));
+  });
+
+  test('rejects finalize without a running marker', async () => {
+    const alice = db('alice');
+    await assertFails(setDoc(doc(alice, MARKER),
+      { ...startMarker({ state: 'done' }), doneAt: serverTimestamp(), migratedCount: 0, migratedSum: 0 }));
+    await seed(ACCOUNT, EMPTY_ACCOUNT); // an account without a marker (not possible through the rules)
+    await assertFails(updateDoc(doc(alice, ACCOUNT), { opening: 10, balance: 10 }));
+  });
+});
+
+describe('after migration: movement plus balance', () => {
+  test('create moves the balance by +amount (income) or -amount (expense) in the same batch', async () => {
+    await seedDone({ opening: 1000, balance: 1000 });
+    const alice = db('alice');
+    await assertSucceeds(withBalance(alice, 'e', NEW_TX.delta, (b) => b.set(txRef(alice, 'e'), NEW_TX)));
+    await assertSucceeds(withBalance(alice, 'i', INCOME_TX.delta, (b) => b.set(txRef(alice, 'i'), INCOME_TX)));
+    assert.equal((await stored(ACCOUNT)).balance, 1000 - TX.amount + 500000);
+    assert.equal((await stored(ACCOUNT)).lastTxId, 'i');
+  });
+
+  test('an amount edit moves the balance by the difference; a description-only edit needs no account write', async () => {
+    await seedDone({ opening: 1000, balance: 1000 - TX.amount });
+    await seed('users/alice/transactions/e', NEW_TX);
+    const alice = db('alice');
+    await assertSucceeds(withBalance(alice, 'e', -100,
+      (b) => b.set(txRef(alice, 'e'), { ...NEW_TX, amount: TX.amount + 100, delta: -(TX.amount + 100) })));
+    assert.equal((await stored(ACCOUNT)).balance, 1000 - TX.amount - 100);
+    await assertSucceeds(setDoc(txRef(alice, 'e'),
+      { ...NEW_TX, amount: TX.amount + 100, delta: -(TX.amount + 100), description: 'Otro' }));
+  });
+
+  test("delete moves the balance back by the movement's delta (getAfter)", async () => {
+    await seedDone({ opening: 1000, balance: 1000 - TX.amount });
+    await seed('users/alice/transactions/e', NEW_TX);
+    const alice = db('alice');
+    await assertSucceeds(withBalance(alice, 'e', TX.amount, (b) => b.delete(txRef(alice, 'e'))));
+    assert.equal((await stored(ACCOUNT)).balance, 1000);
+  });
+
+  test('rejects a movement write without the account write, and an account write without the movement', async () => {
+    await seedDone({ opening: 1000, balance: 1000 - TX.amount });
+    await seed('users/alice/transactions/e', NEW_TX);
+    const alice = db('alice');
+    await assertFails(setDoc(txRef(alice, 'n'), NEW_TX));
+    await assertFails(setDoc(txRef(alice, 'e'), { ...NEW_TX, amount: 1, delta: -1 }));
+    await assertFails(deleteDoc(txRef(alice, 'e')));
+    await assertFails(updateDoc(doc(alice, ACCOUNT), { balance: increment(-5), lastTxId: 'e' }));
+    await assertFails(updateDoc(doc(alice, ACCOUNT), { balance: increment(-5), lastTxId: 'nope' }));
+  });
+
+  test('rejects a balance change that does not match, or a lastTxId pointing to another movement', async () => {
+    await seedDone({ opening: 1000, balance: 1000 - TX.amount });
+    await seed('users/alice/transactions/e', NEW_TX);
+    const alice = db('alice');
+    await assertFails(withBalance(alice, 'n', NEW_TX.delta + 1, (b) => b.set(txRef(alice, 'n'), NEW_TX)));
+    await assertFails(withBalance(alice, 'n', TX.amount, (b) => b.set(txRef(alice, 'n'), NEW_TX)));
+    await assertFails(withBalance(alice, 'e', NEW_TX.delta, (b) => b.set(txRef(alice, 'n'), NEW_TX)));
+  });
+
+  test('rejects two balance-changing movements on one account in one batch', async () => {
+    await seedDone({ opening: 1000, balance: 1000 });
+    const alice = db('alice');
+    await assertFails(withBalance(alice, 'n2', 2 * NEW_TX.delta, (b) => {
+      b.set(txRef(alice, 'n1'), NEW_TX);
+      b.set(txRef(alice, 'n2'), NEW_TX);
+    }));
+  });
+
+  test('rejects a stale edit (old delta out of date)', async () => {
+    // Stored: -12550. The client still thinks it was -10000, so for the new
+    // -15100 it moves the balance by -5100 instead of -2550.
+    await seedDone({ opening: 1000, balance: 1000 - TX.amount });
+    await seed('users/alice/transactions/e', NEW_TX);
+    const alice = db('alice');
+    await assertFails(withBalance(alice, 'e', -5100,
+      (b) => b.set(txRef(alice, 'e'), { ...NEW_TX, amount: 15100, delta: -15100 })));
+  });
+
+  test('rejects moving a movement to another account, or a movement on a missing or archived account', async () => {
+    await seedDone({ opening: 1000, balance: 1000 - TX.amount });
+    await seed('users/alice/transactions/e', NEW_TX);
+    await seed('users/alice/accounts/other', { ...EMPTY_ACCOUNT, name: 'Otra' });
+    await seed('users/alice/accounts/closed', { ...EMPTY_ACCOUNT, name: 'Cerrada', archived: true });
+    const alice = db('alice');
+    await assertFails(setDoc(txRef(alice, 'e'), { ...NEW_TX, accountId: 'other' }));
+    await assertFails(withBalance(alice, 'e', 0, (b) => b.set(txRef(alice, 'e'), { ...NEW_TX, accountId: 'other' }),
+      'users/alice/accounts/other'));
+    await assertFails(setDoc(txRef(alice, 'g'), { ...NEW_TX, accountId: 'ghost' }));
+    await assertFails(withBalance(alice, 'c', NEW_TX.delta, (b) => b.set(txRef(alice, 'c'), { ...NEW_TX, accountId: 'closed' }),
+      'users/alice/accounts/closed'));
+  });
+
+  test('rejects account deletes and changes to name, kind or opening', async () => {
+    await seedDone({ opening: 1000, balance: 1000 });
+    const ref = doc(db('alice'), ACCOUNT);
+    await assertFails(deleteDoc(ref));
+    await assertFails(updateDoc(ref, { name: 'Otra' }));
+    await assertFails(updateDoc(ref, { kind: 'credit' }));
+    await assertFails(updateDoc(ref, { opening: 2000 }));
+    await assertFails(updateDoc(ref, { archived: true }));
+  });
+
+  test('AJUSTAR SALDO: opening and balance move together by the same amount', async () => {
+    await seedDone({ opening: 1000, balance: 400 });
+    const ref = doc(db('alice'), ACCOUNT);
+    await assertSucceeds(updateDoc(ref, { opening: increment(250), balance: increment(250) }));
+    await assertSucceeds(updateDoc(ref, { opening: 900, balance: 300 })); // -350 each
+    assert.deepEqual(await stored(ACCOUNT), { ...EMPTY_ACCOUNT, opening: 900, balance: 300 });
+  });
+
+  test('AJUSTAR SALDO: different amounts, only one of them, no change or other fields are denied', async () => {
+    await seedDone({ opening: 1000, balance: 400 });
+    const ref = doc(db('alice'), ACCOUNT);
+    await assertFails(updateDoc(ref, { opening: 1100, balance: 450 }));
+    await assertFails(updateDoc(ref, { balance: 450 }));
+    await assertFails(updateDoc(ref, { opening: 1100 }));
+    await assertFails(updateDoc(ref, { opening: 1000, balance: 400, name: 'Otra' }));
+    await assertFails(updateDoc(ref, { opening: 1100, balance: 500, lastTxId: 'x' }));
+    await assertFails(updateDoc(ref, { opening: 1100, balance: 500, archived: true }));
+  });
+});
+
+describe('new collections: isolation and allowlist', () => {
+  test('another user can not read or write accounts or settings', async () => {
+    await seedDone({ opening: 1000, balance: 1000 });
+    const bob = db('bob');
+    await assertFails(getDoc(doc(bob, ACCOUNT)));
+    await assertFails(getDocs(collection(bob, 'users/alice/accounts')));
+    await assertFails(getDoc(doc(bob, MARKER)));
+    await assertFails(updateDoc(doc(bob, ACCOUNT), { opening: 2000, balance: 2000 }));
+    await assertFails(setDoc(doc(bob, 'users/alice/settings/migration'), startMarker()));
+    await assertFails(startBatch(db('bob'))); // writing into alice's paths
+  });
+
+  test('off the allowlist, accounts and settings are denied', async () => {
+    await seed('users/carol/settings/migration', { state: 'running', accountId: P, backupSha256: SHA });
+    await seed(`users/carol/accounts/${P}`, EMPTY_ACCOUNT);
+    const carol = db('carol');
+    await assertFails(getDoc(doc(carol, 'users/carol/settings/migration')));
+    await assertFails(getDoc(doc(carol, `users/carol/accounts/${P}`)));
+    const b = writeBatch(carol);
+    b.set(doc(carol, 'users/carol/settings/migration2'), startMarker());
+    await assertFails(b.commit());
+  });
+
+  test("settings documents other than 'migration' can not be written", async () => {
+    // Reading settings is allowed (exportData lists the collection); only the
+    // marker can ever exist there.
+    const alice = db('alice');
+    await assertFails(setDoc(doc(alice, 'users/alice/settings/theme'), { dark: true }));
+    const b = writeBatch(alice);
+    b.set(doc(alice, 'users/alice/settings/other'), startMarker());
+    b.set(doc(alice, ACCOUNT), EMPTY_ACCOUNT);
+    await assertFails(b.commit());
+  });
 });
