@@ -72,15 +72,7 @@
           <h2 class="tx__subtitle" id="mig-title">PASAR A CUENTAS</h2>
           <p class="budget__text" id="mig-intro"></p>
           <div class="mig__steps" id="mig-steps">
-            <div class="mig__step" id="mig-step-backup">
-              <p class="tx__field">1. EXPORTA UN RESPALDO Y GUÁRDALO</p>
-              <button class="budget__btn" id="mig-export" type="button">EXPORTAR RESPALDO</button>
-              <p class="budget__text" id="mig-export-status" role="status"></p>
-            </div>
-            <label class="tx__field mig__step" id="mig-step-file">2. ELIGE ESE RESPALDO
-              <input class="tx__input" id="mig-file" type="file" accept=".json,application/json" />
-            </label>
-            <label class="tx__field mig__step" id="mig-step-balance">3. SALDO REAL DE HOY EN «PRINCIPAL» (MXN)
+            <label class="tx__field mig__step" id="mig-step-balance">SALDO REAL DE HOY EN «PRINCIPAL» (MXN)
               <input class="tx__input" id="mig-balance" type="text" inputmode="decimal" placeholder="0.00" autocomplete="off" />
             </label>
           </div>
@@ -145,12 +137,6 @@
             <p class="budget__text" id="tx-empty" hidden>No hay movimientos en este mes.</p>
             <ul class="tx__list" id="tx-list"></ul>
           </div>
-        </div>
-
-        <!-- Respaldo: js/backup.js arma el JSON en el navegador y lo descarga; no sube nada -->
-        <div class="budget__backup">
-          <button class="budget__btn" id="backup-btn" type="button">EXPORTAR RESPALDO</button>
-          <p class="budget__text" id="backup-status" role="status"></p>
         </div>
       </section>
     </div>

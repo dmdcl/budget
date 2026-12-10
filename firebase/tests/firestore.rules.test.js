@@ -221,16 +221,20 @@ const EMPTY_ACCOUNT = { name: 'Principal', kind: 'debit', opening: 0, balance: 0
 const NEW_TX = { ...TX, accountId: P, delta: -TX.amount }; // TX is an expense
 const INCOME_TX = { ...TX, type: 'income', amount: 500000, accountId: P, delta: 500000 };
 const startMarker = (extra = {}) =>
-  ({ state: 'running', accountId: P, backupSha256: SHA, startedAt: serverTimestamp(), ...extra });
+  ({ state: 'running', accountId: P, startedAt: serverTimestamp(), ...extra });
 
 // Migration states, seeded with the rules off.
-async function seedRunning() {
-  await seed(MARKER, { state: 'running', accountId: P, backupSha256: SHA, startedAt: new Date('2026-12-01T12:00:00Z') });
+// Markers from an earlier app version carry backupSha256; new ones don't.
+async function seedRunning({ withHash = false } = {}) {
+  await seed(MARKER, {
+    state: 'running', accountId: P, ...(withHash ? { backupSha256: SHA } : {}),
+    startedAt: new Date('2026-12-01T12:00:00Z'),
+  });
   await seed(ACCOUNT, EMPTY_ACCOUNT);
 }
-async function seedDone({ opening = 0, balance = 0, archived = false } = {}) {
+async function seedDone({ opening = 0, balance = 0, archived = false, withHash = false } = {}) {
   await seed(MARKER, {
-    state: 'done', accountId: P, backupSha256: SHA, startedAt: new Date('2026-12-01T12:00:00Z'),
+    state: 'done', accountId: P, ...(withHash ? { backupSha256: SHA } : {}), startedAt: new Date('2026-12-01T12:00:00Z'),
     doneAt: new Date('2026-12-01T12:05:00Z'), migratedCount: 0, migratedSum: balance - opening,
   });
   await seed(ACCOUNT, { ...EMPTY_ACCOUNT, opening, balance, archived });
@@ -283,10 +287,22 @@ describe('migration start', () => {
     await assertFails(setDoc(doc(db('alice'), MARKER), startMarker()));
   });
 
+  test('starts without backupSha256', async () => {
+    await assertSucceeds(startBatch(db('alice')));
+    assert.equal('backupSha256' in (await stored(MARKER)), false);
+  });
+
+  test('starts with a valid backupSha256', async () => {
+    await assertSucceeds(startBatch(db('alice'), startMarker({ backupSha256: SHA })));
+    assert.equal((await stored(MARKER)).backupSha256, SHA);
+  });
+
   test('rejects a marker with a bad backupSha256, a client-set startedAt, or extra keys', async () => {
     for (const marker of [
       startMarker({ backupSha256: 'xyz' }),
       startMarker({ backupSha256: 'A'.repeat(64) }),
+      startMarker({ backupSha256: 123 }),
+      startMarker({ backupSha256: null }),
       startMarker({ startedAt: new Date('2026-12-01T00:00:00Z') }),
       startMarker({ state: 'done' }),
       startMarker({ note: 'x' }),
@@ -391,6 +407,27 @@ describe('migration run', () => {
     await assertFails(updateDoc(doc(alice, ACCOUNT), { opening: 5, balance: 5 }));
     await assertFails(withBalance(alice, 'e', -TX.amount,
       (b) => b.update(txRef(alice, 'e'), { accountId: P, delta: -TX.amount })));
+  });
+});
+
+describe('resuming a running marker, with or without backupSha256', () => {
+  for (const withHash of [true, false]) {
+    test(`movement update and finish work (marker ${withHash ? 'with' : 'without'} hash)`, async () => {
+      await seedRunning({ withHash });
+      await seed('users/alice/transactions/e', TX);
+      const alice = db('alice');
+      await assertSucceeds(updateDoc(txRef(alice, 'e'), { accountId: P, delta: -TX.amount }));
+      await assertSucceeds(finalizeBatch(alice, { opening: 150000, balance: 100000, count: 1, sum: -50000 }));
+      assert.equal((await stored(MARKER)).state, 'done');
+    });
+  }
+
+  test('a done marker without a hash still enforces balance pairing', async () => {
+    await seedDone({ opening: 1000, balance: 1000 });
+    const alice = db('alice');
+    await assertFails(setDoc(txRef(alice, 't1'), NEW_TX)); // no balance update
+    await assertFails(withBalance(alice, 't1', NEW_TX.delta + 1, (b) => b.set(txRef(alice, 't1'), NEW_TX)));
+    await assertSucceeds(withBalance(alice, 't1', NEW_TX.delta, (b) => b.set(txRef(alice, 't1'), NEW_TX)));
   });
 });
 
