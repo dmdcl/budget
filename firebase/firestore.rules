@@ -233,15 +233,17 @@ service cloud.firestore {
       match /settings/{docId} {
         allow read: if canAccess(uid);
 
-        // Migration start: the marker and its empty account in one batch,
-        // after the app verified a fresh backup (its SHA-256 is kept here).
+        // Migration start: the marker and its empty account in one batch.
+        // backupSha256 is optional: markers from an earlier app version have
+        // it; new ones don't.
         allow create: if canAccess(uid) && docId == 'migration'
           && request.resource.data.keys().hasOnly(['state', 'accountId', 'backupSha256', 'startedAt'])
-          && request.resource.data.keys().hasAll(['state', 'accountId', 'backupSha256', 'startedAt'])
+          && request.resource.data.keys().hasAll(['state', 'accountId', 'startedAt'])
           && request.resource.data.state == 'running'
           && isId(request.resource.data.accountId)
-          && request.resource.data.backupSha256 is string
-          && request.resource.data.backupSha256.matches('^[0-9a-f]{64}$')
+          && (!('backupSha256' in request.resource.data)
+            || (request.resource.data.backupSha256 is string
+              && request.resource.data.backupSha256.matches('^[0-9a-f]{64}$')))
           && request.resource.data.startedAt == request.time
           && existsAfter(userDoc(uid, 'accounts', request.resource.data.accountId));
 
