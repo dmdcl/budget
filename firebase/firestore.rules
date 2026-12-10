@@ -1,16 +1,24 @@
 rules_version = '2';
 
-// Deploy (by hand, the user runs it; there is no CI deploy yet). From the app
+// Deploy (by hand, the user runs it; there is no CI deploy). From this
 // repo's firebase/ folder, signed in with `firebase login`:
 //   firebase deploy --only firestore:rules --project dirgo-cloud-app-1
 // The --project flag is required: .firebaserc defaults to the emulators'
 // demo-dirgocloud project. Run `npm test` first. Create your allowlist/{uid}
 // document in the console BEFORE deploying, or you lock yourself out.
 
-// Budget app (/budget/). All data lives under users/{uid}:
+// Budget app (budget.dirgo.cloud). All data lives under users/{uid}:
 //   transactions/{id}: date 'YYYY-MM-DD', type 'expense' | 'income',
 //     amount (int, MXN cents, > 0), categoryId (string or null, optional),
-//     description (string up to 200 chars, optional)
+//     description (string up to 200 chars, optional). Since the A1
+//     migration also accountId (string) and delta (int cents: +amount for
+//     income, -amount for expense). Old-shape movements (no accountId) are
+//     writable only until the migration starts.
+//   accounts/{id}: name (1-40 chars), kind 'debit', opening (int cents),
+//     balance (int cents), archived (bool), lastTxId (string or null): the
+//     movement written in the same batch that moved the balance.
+//   settings/migration: the A1 migration marker. state 'running' -> 'done';
+//     never deleted, so the old app stays write-blocked for good.
 //   categories/{id}: name (1-40 chars), type 'expense' | 'income',
 //     budget (int, MXN cents, >= 0): monthly limit, same every month; 0 = none
 // Only the signed-in owner can read or write their documents, and only if
@@ -18,6 +26,11 @@ rules_version = '2';
 // managed by hand in the console (or the emulator seed script); clients can
 // never read or write it. Everything else (including the users/{uid}
 // document itself) is denied.
+// The rules check shape, ownership and that every movement write moves its
+// account's balance by exactly that movement's delta change, in the same
+// batch; AJUSTAR SALDO moves opening and balance together. So balance -
+// opening = sum(delta) holds, but the rules can't add movements up: the
+// app's A4 check compares the two with an aggregate query.
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -35,6 +48,19 @@ service cloud.firestore {
       return isOwner(uid) && isAllowed();
     }
 
+    function userDoc(uid, coll, id) {
+      return /databases/$(database)/documents/users/$(uid)/$(coll)/$(id);
+    }
+
+    function markerPath(uid) {
+      return userDoc(uid, 'settings', 'migration');
+    }
+
+    // Migration state before this write: 'none' | 'running' | 'done'.
+    function migrationState(uid) {
+      return exists(markerPath(uid)) ? get(markerPath(uid)).data.state : 'none';
+    }
+
     function isEntryType(value) {
       return value in ['expense', 'income'];
     }
@@ -44,17 +70,49 @@ service cloud.firestore {
       return value is int && value >= min && value <= 100000000000;
     }
 
-    function isTransaction(d) {
-      return d.keys().hasAll(['date', 'type', 'amount'])
-        && d.keys().hasOnly(['date', 'type', 'amount', 'categoryId', 'description'])
-        && d.date is string
+    // Whole MXN cents, may be negative (balances, deltas).
+    function isSignedCents(value) {
+      return value is int && value >= -100000000000 && value <= 100000000000;
+    }
+
+    function isId(value) {
+      return value is string && value.size() > 0 && value.size() <= 128;
+    }
+
+    function hasTxFields(d) {
+      return d.date is string
         && d.date.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
         && isEntryType(d.type)
         && isCents(d.amount, 1)
-        && (d.get('categoryId', null) == null
-          || (d.categoryId is string && d.categoryId.size() > 0 && d.categoryId.size() <= 128))
+        && (d.get('categoryId', null) == null || isId(d.categoryId))
         && d.get('description', '') is string
         && d.get('description', '').size() <= 200;
+    }
+
+    // The shape the app wrote before A1c (no account).
+    function isOldTransaction(d) {
+      return d.keys().hasAll(['date', 'type', 'amount'])
+        && d.keys().hasOnly(['date', 'type', 'amount', 'categoryId', 'description'])
+        && hasTxFields(d);
+    }
+
+    function isTransaction(d) {
+      return d.keys().hasAll(['date', 'type', 'amount', 'accountId', 'delta'])
+        && d.keys().hasOnly(['date', 'type', 'amount', 'categoryId', 'description', 'accountId', 'delta'])
+        && hasTxFields(d)
+        && isId(d.accountId)
+        && d.delta == (d.type == 'income' ? d.amount : -d.amount);
+    }
+
+    function isAccount(d) {
+      return d.keys().hasAll(['name', 'kind', 'opening', 'balance', 'archived', 'lastTxId'])
+        && d.keys().hasOnly(['name', 'kind', 'opening', 'balance', 'archived', 'lastTxId'])
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 40
+        && d.kind == 'debit'
+        && isSignedCents(d.opening)
+        && isSignedCents(d.balance)
+        && d.archived is bool
+        && (d.lastTxId == null || isId(d.lastTxId));
     }
 
     function isCategory(d) {
@@ -65,10 +123,144 @@ service cloud.firestore {
         && isCents(d.budget, 0);
     }
 
+    // Movement side: the same batch writes its account with lastTxId = this
+    // movement and the balance moved by exactly `change`.
+    function movesBalance(uid, txId, accountId, change) {
+      let before = get(userDoc(uid, 'accounts', accountId)).data;
+      let after = getAfter(userDoc(uid, 'accounts', accountId)).data;
+      return after.lastTxId == txId
+        && after.archived == false
+        && after.balance == before.balance + change;
+    }
+
+    // Account side: the movement named by lastTxId belongs to this account and
+    // its delta changed (created, edited or deleted in this batch) by exactly
+    // the balance change. getAfter sees a deleted movement as gone (delta 0).
+    function matchesMovement(uid, accountId, txId, balanceChange) {
+      let path = userDoc(uid, 'transactions', txId);
+      let beforeDelta = exists(path) ? get(path).data.delta : 0;
+      let afterDelta = existsAfter(path) ? getAfter(path).data.delta : 0;
+      let owner = existsAfter(path) ? getAfter(path).data.accountId : get(path).data.accountId;
+      return owner == accountId && balanceChange == afterDelta - beforeDelta;
+    }
+
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // Movements by migration state. 'none': the old app's shape, as before
+    // A1c. 'running': an old movement only gains accountId (the marker's
+    // account) and delta; the balance is set once at the end. 'done': every
+    // delta change moves the account's balance in the same batch, and a
+    // movement keeps its account for life (A3 transfers will revisit).
+    function txCreateOk(uid, id, state, d) {
+      return (state == 'none' && isOldTransaction(d))
+        || (state == 'done' && isTransaction(d)
+          && movesBalance(uid, id, d.accountId, d.delta));
+    }
+
+    function txUpdateOk(uid, id, state, old, d) {
+      return (state == 'none' && isOldTransaction(old) && isOldTransaction(d))
+        || (state == 'running' && isOldTransaction(old) && isTransaction(d)
+          && changedOnly(['accountId', 'delta'])
+          && d.accountId == get(markerPath(uid)).data.accountId)
+        || (state == 'done' && isTransaction(old) && isTransaction(d)
+          && d.accountId == old.accountId
+          && (d.delta == old.delta
+            || movesBalance(uid, id, old.accountId, d.delta - old.delta)));
+    }
+
+    function txDeleteOk(uid, id, state, old) {
+      return (state == 'none' && isOldTransaction(old))
+        || (state == 'done' && isTransaction(old)
+          && movesBalance(uid, id, old.accountId, -old.delta));
+    }
+
+    // Accounts by migration state. 'running': the last step sets opening and
+    // balance once, in the batch that marks the migration done (the marker
+    // checks the sum). 'done': either only balance and lastTxId move, by the
+    // one movement written in the same batch; or AJUSTAR SALDO: opening and
+    // balance move together by the same nonzero amount and nothing else
+    // changes, so balance - opening (= the sum of the deltas) still holds.
+    function accountUpdateOk(uid, accountId, state) {
+      return (state == 'running'
+          && getAfter(markerPath(uid)).data.state == 'done'
+          && get(markerPath(uid)).data.accountId == accountId
+          && changedOnly(['opening', 'balance']))
+        || (state == 'done'
+          && changedOnly(['balance', 'lastTxId'])
+          && isId(request.resource.data.lastTxId)
+          && matchesMovement(uid, accountId, request.resource.data.lastTxId,
+               request.resource.data.balance - resource.data.balance))
+        || (state == 'done'
+          && changedOnly(['opening', 'balance'])
+          && request.resource.data.balance != resource.data.balance
+          && request.resource.data.balance - resource.data.balance
+            == request.resource.data.opening - resource.data.opening);
+    }
+
     match /users/{uid} {
       match /transactions/{id} {
-        allow read, delete: if canAccess(uid);
-        allow create, update: if canAccess(uid) && isTransaction(request.resource.data);
+        allow read: if canAccess(uid);
+        allow create: if canAccess(uid)
+          && txCreateOk(uid, id, migrationState(uid), request.resource.data);
+        allow update: if canAccess(uid)
+          && txUpdateOk(uid, id, migrationState(uid), resource.data, request.resource.data);
+        allow delete: if canAccess(uid)
+          && txDeleteOk(uid, id, migrationState(uid), resource.data);
+      }
+
+      match /accounts/{accountId} {
+        allow read: if canAccess(uid);
+
+        // Created only together with the migration marker, in the same batch,
+        // empty (A2 will allow more accounts).
+        allow create: if canAccess(uid) && !exists(markerPath(uid))
+          && getAfter(markerPath(uid)).data.state == 'running'
+          && getAfter(markerPath(uid)).data.accountId == accountId
+          && isAccount(request.resource.data)
+          && request.resource.data.opening == 0
+          && request.resource.data.balance == 0
+          && request.resource.data.archived == false
+          && request.resource.data.lastTxId == null;
+
+        allow update: if canAccess(uid) && isAccount(request.resource.data)
+          && accountUpdateOk(uid, accountId, migrationState(uid));
+
+        // No deletes (A2 archives instead).
+      }
+
+      match /settings/{docId} {
+        allow read: if canAccess(uid);
+
+        // Migration start: the marker and its empty account in one batch,
+        // after the app verified a fresh backup (its SHA-256 is kept here).
+        allow create: if canAccess(uid) && docId == 'migration'
+          && request.resource.data.keys().hasOnly(['state', 'accountId', 'backupSha256', 'startedAt'])
+          && request.resource.data.keys().hasAll(['state', 'accountId', 'backupSha256', 'startedAt'])
+          && request.resource.data.state == 'running'
+          && isId(request.resource.data.accountId)
+          && request.resource.data.backupSha256 is string
+          && request.resource.data.backupSha256.matches('^[0-9a-f]{64}$')
+          && request.resource.data.startedAt == request.time
+          && existsAfter(userDoc(uid, 'accounts', request.resource.data.accountId));
+
+        // Migration end, once: running -> done, with the totals the app
+        // counted. The account's balance must equal opening + migratedSum.
+        allow update: if canAccess(uid) && docId == 'migration'
+          && resource.data.state == 'running'
+          && request.resource.data.state == 'done'
+          && changedOnly(['state', 'doneAt', 'migratedCount', 'migratedSum'])
+          && request.resource.data.keys().hasAll(['doneAt', 'migratedCount', 'migratedSum'])
+          && request.resource.data.doneAt == request.time
+          && request.resource.data.migratedCount is int
+          && request.resource.data.migratedCount >= 0
+          && isSignedCents(request.resource.data.migratedSum)
+          && getAfter(userDoc(uid, 'accounts', resource.data.accountId)).data.balance
+            == getAfter(userDoc(uid, 'accounts', resource.data.accountId)).data.opening
+              + request.resource.data.migratedSum;
+
+        // No deletes, and no other settings documents yet.
       }
 
       match /categories/{id} {
